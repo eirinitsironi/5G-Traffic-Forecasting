@@ -2,12 +2,15 @@
 Task 4 - Multivariate forecasting (UL + DL together)
 ====================================================
 Models:
-  - Naive            : repeats the last observed value (baseline)
-  - LSTM (multi)     : input (L, 2) -> output (H, 2)
-  - PatchTST         : channel-independent patch Transformer (Nie et al., 2023)
-  - PatchTST-CM      : channel-mixing variant - patches of BOTH series are tokens in the
-                       same attention sequence (+ channel embedding), so the model can
-                       attend across UL/DL and exploit their correlation.
+- Naive            : persistence baseline (repeats last observed value across H steps)
+- LSTM (multi)     : input (L, 2) -> output (H, 2)
+- PatchTST         : channel-independent patch Transformer + RevIN (Nie et al., 2023)
+- PatchTST-CM      : channel-mixing patch Transformer + RevIN + learnable channel embedding
+
+Methodology & Diagnostics:
+- End-replication padding in PatchTST variants for arbitrary LOOKBACK values
+- Multi-step horizon evaluation (HORIZONS = [1, 5]) with purge-gap train/val split
+- Lagged UL-DL cross-correlation diagnostic (CCF, lags -5..+5) on train set
 """
 import os
 import sys
@@ -16,12 +19,17 @@ import numpy as np
 import pandas as pd
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from torch.utils.data import DataLoader, TensorDataset
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
-from preprocessing import preprocess, inverse, COLS, LOOKBACK, HORIZON, URL
+from preprocessing import preprocess, COLS, LOOKBACK, URL
+from metrics_utils import (
+    metrics, clip_non_negative, inverse_3d, split_train_val,
+    count_params, predict_and_time,
+)
 
 SEED = 42
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
@@ -29,16 +37,63 @@ EPOCHS = 60
 BATCH = 64
 LR = 1e-3
 PATIENCE = 8
-VAL_RATIO = 0.10      # last 10% of train windows (chronological) -> early stopping
+VAL_RATIO = 0.10
+HORIZONS = [1, 5]     # Primary 1-step (1 min) + Multi-step (5 mins)
 
 
-def set_seed(s=SEED):
-    np.random.seed(s); torch.manual_seed(s)
+def set_seed(s: int = SEED):
+    np.random.seed(s)
+    torch.manual_seed(s)
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(s)
 
 
+# ------------------------- Cross-Correlation Diagnostic -------------------------
+def compute_cross_correlation(train_df: pd.DataFrame, max_lag: int = 5):
+    """Pearson cross-correlation between UL(t) and DL(t + lag) on the train set."""
+    u = train_df[COLS[0]].values.astype(np.float64)
+    d = train_df[COLS[1]].values.astype(np.float64)
+    u = (u - u.mean()) / (u.std() + 1e-12)
+    d = (d - d.mean()) / (d.std() + 1e-12)
+    ccf = {}
+    for lag in range(-max_lag, max_lag + 1):
+        if lag == 0:
+            ccf[lag] = float(np.mean(u * d))
+        elif lag > 0:
+            ccf[lag] = float(np.mean(u[:-lag] * d[lag:]))
+        else:
+            ccf[lag] = float(np.mean(u[-lag:] * d[:lag]))
+    print("\n--- Cross-Correlation corr(UL_t, DL_{t+lag}) on Train ---")
+    print("  " + ", ".join(f"lag={k:+d}: {v:.3f}" for k, v in ccf.items()))
+    return ccf
+
+
 # ------------------------------------ Models ------------------------------------
+class RevIN(nn.Module):
+    """Reversible Instance Normalization (Kim et al., 2022)."""
+    def __init__(self, num_features: int, eps: float = 1e-5, affine: bool = True):
+        super().__init__()
+        self.eps = eps
+        self.affine = affine
+        if affine:
+            self.weight = nn.Parameter(torch.ones(1, 1, num_features))
+            self.bias = nn.Parameter(torch.zeros(1, 1, num_features))
+
+    def normalize(self, x: torch.Tensor):
+        mean = x.mean(dim=1, keepdim=True).detach()
+        var = x.var(dim=1, keepdim=True, unbiased=False).detach()
+        stdev = torch.sqrt(var + self.eps)
+        x_norm = (x - mean) / stdev
+        if self.affine:
+            x_norm = x_norm * self.weight + self.bias
+        return x_norm, mean, stdev
+
+    def denormalize(self, y: torch.Tensor, mean: torch.Tensor, stdev: torch.Tensor):
+        if self.affine:
+            y = (y - self.bias) / (self.weight + self.eps * self.eps)
+        return y * stdev + mean
+
+
 class LSTMForecaster(nn.Module):
     def __init__(self, n_feat=2, horizon=1, hidden=64, layers=2, dropout=0.2):
         super().__init__()
@@ -47,21 +102,32 @@ class LSTMForecaster(nn.Module):
                             dropout=dropout if layers > 1 else 0.0)
         self.head = nn.Linear(hidden, horizon * n_feat)
 
-    def forward(self, x):                       # x: (B, L, F)
+    def forward(self, x):
         out, _ = self.lstm(x)
         return self.head(out[:, -1]).view(-1, self.h, self.f)
 
 
 class PatchTST(nn.Module):
-    """channel_mix=False : original PatchTST (shared weights, channels independent)
-       channel_mix=True  : all patches of all channels form one token sequence"""
+    """channel_mix=False : original PatchTST (channel-independent) + RevIN
+       channel_mix=True  : all patches of all channels form one attention sequence + RevIN
+       Includes end-replication padding (Nie et al., 2023) so no trailing timesteps are dropped."""
     def __init__(self, n_feat=2, lookback=LOOKBACK, horizon=1, patch_len=12, stride=6,
                  d_model=64, n_heads=4, n_layers=2, d_ff=128, dropout=0.2,
-                 channel_mix=False):
+                 channel_mix=False, use_revin=True):
         super().__init__()
         self.f, self.h, self.mix = n_feat, horizon, channel_mix
+        self.use_revin = use_revin
+        if use_revin:
+            self.revin = RevIN(n_feat, affine=True)
         self.patch_len, self.stride = patch_len, stride
-        self.n_patches = (lookback - patch_len) // stride + 1
+
+        rem = (lookback - patch_len) % stride
+        self.pad_len = 0 if (lookback >= patch_len and rem == 0) else (
+            (patch_len - lookback) if lookback < patch_len else (stride - rem)
+        )
+        padded_len = lookback + self.pad_len
+        self.n_patches = (padded_len - patch_len) // stride + 1
+
         self.embed = nn.Linear(patch_len, d_model)
         self.pos = nn.Parameter(torch.zeros(1, self.n_patches, d_model))
         nn.init.trunc_normal_(self.pos, std=0.02)
@@ -72,56 +138,67 @@ class PatchTST(nn.Module):
                                            batch_first=True, norm_first=True)
         self.encoder = nn.TransformerEncoder(layer, n_layers, enable_nested_tensor=False)
         self.drop = nn.Dropout(dropout)
-        # head: flattened representation of all tokens -> horizon*F outputs (mix)
-        #       or of one channel's tokens -> horizon (independent)
         if channel_mix:
             self.head = nn.Linear(n_feat * self.n_patches * d_model, horizon * n_feat)
         else:
             self.head = nn.Linear(self.n_patches * d_model, horizon)
 
-    def forward(self, x):                                    # x: (B, L, F)
+    def forward(self, x):
         B = x.size(0)
-        x = x.permute(0, 2, 1)                               # (B, F, L)
-        x = x.unfold(-1, self.patch_len, self.stride)        # (B, F, n_patches, P)
-        z = self.embed(x) + self.pos.unsqueeze(1)            # (B, F, n_patches, d)
+        if self.use_revin:
+            x, mean, stdev = self.revin.normalize(x)
+        x = x.permute(0, 2, 1)                                   # (B, F, L)
+        if self.pad_len > 0:
+            x = F.pad(x, (0, self.pad_len), mode="replicate")
+        x = x.unfold(-1, self.patch_len, self.stride)            # (B, F, n_patches, P)
+        z = self.embed(x) + self.pos.unsqueeze(1)                # (B, F, n_patches, d)
         if self.mix:
             z = z + self.chan
-            z = z.reshape(B, self.f * self.n_patches, -1)    # one sequence, all channels
+            z = z.reshape(B, self.f * self.n_patches, -1)
             z = self.encoder(self.drop(z))
-            return self.head(z.reshape(B, -1)).view(B, self.h, self.f)
-        z = z.reshape(B * self.f, self.n_patches, -1)        # channels as batch
-        z = self.encoder(self.drop(z))
-        out = self.head(z.reshape(B * self.f, -1))           # (B*F, H)
-        return out.view(B, self.f, self.h).permute(0, 2, 1)  # (B, H, F)
+            out = self.head(z.reshape(B, -1)).view(B, self.h, self.f)
+        else:
+            z = z.reshape(B * self.f, self.n_patches, -1)
+            z = self.encoder(self.drop(z))
+            out = self.head(z.reshape(B * self.f, -1))
+            out = out.view(B, self.f, self.h).permute(0, 2, 1)
+        if self.use_revin:
+            out = self.revin.denormalize(out, mean, stdev)
+        return out
 
 
-# ------------------------------------ Training ------------------------------------
-def train_model(model, Xtr, ytr, name):
+# ------------------------------------ Training & Evaluation ------------------------------------
+def train_model(model, Xtr, ytr, name, horizon: int):
     model.to(DEVICE)
-    n_val = int(len(Xtr) * VAL_RATIO)
-    Xa, ya, Xv, yv = Xtr[:-n_val], ytr[:-n_val], Xtr[-n_val:], ytr[-n_val:]
+    Xa, ya, Xv, yv = split_train_val(Xtr, ytr, VAL_RATIO, horizon=horizon)
     dl = DataLoader(TensorDataset(torch.from_numpy(Xa), torch.from_numpy(ya)),
-                    batch_size=BATCH, shuffle=True)    # shuffling WINDOWS is fine
+                    batch_size=BATCH, shuffle=True)
     Xv_t, yv_t = torch.from_numpy(Xv).to(DEVICE), torch.from_numpy(yv).to(DEVICE)
     opt = torch.optim.AdamW(model.parameters(), lr=LR, weight_decay=1e-4)
     sched = torch.optim.lr_scheduler.ReduceLROnPlateau(opt, factor=0.5, patience=3)
     loss_fn = nn.MSELoss()
     best, best_state, bad = np.inf, None, 0
     hist = []
-    t0 = time.time()
+    t0 = time.perf_counter()
+
     for ep in range(1, EPOCHS + 1):
-        model.train(); tl = 0
+        model.train()
+        tl = 0.0
         for xb, yb in dl:
             xb, yb = xb.to(DEVICE), yb.to(DEVICE)
             opt.zero_grad()
             loss = loss_fn(model(xb), yb)
             loss.backward()
             nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-            opt.step(); tl += loss.item() * len(xb)
+            opt.step()
+            tl += loss.item() * len(xb)
+
         model.eval()
         with torch.no_grad():
             vl = loss_fn(model(Xv_t), yv_t).item()
-        sched.step(vl); hist.append((tl / len(Xa), vl))
+        sched.step(vl)
+        hist.append((tl / len(Xa), vl))
+
         if vl < best - 1e-7:
             best, bad = vl, 0
             best_state = {k: v.clone() for k, v in model.state_dict().items()}
@@ -129,112 +206,121 @@ def train_model(model, Xtr, ytr, name):
             bad += 1
             if bad >= PATIENCE:
                 break
+
+    train_time = time.perf_counter() - t0
     model.load_state_dict(best_state)
     print(f"[{name}] {ep} epochs, best val MSE={best:.5f}, "
-          f"params={sum(p.numel() for p in model.parameters()):,}, {time.time()-t0:.0f}s")
-    return model, hist
+          f"params={count_params(model):,}, train={train_time:.2f}s")
+    return model, hist, float(train_time)
 
 
-@torch.no_grad()
-def predict(model, X):
-    model.eval()
-    out = [model(torch.from_numpy(X[i:i + 512]).to(DEVICE)).cpu().numpy()
-           for i in range(0, len(X), 512)]
-    return np.concatenate(out)
-
-
-# ------------------------------------ Metrics ------------------------------------
-METRICS = ["RMSE", "MAE", "MAPE(%)", "sMAPE(%)", "WAPE(%)"]
-
-def metrics(y_true, y_pred, eps=1e-8):
-    """y arrays in ORIGINAL scale, shape (N,)."""
-    err = y_true - y_pred
-    rmse = float(np.sqrt(np.mean(err ** 2)))
-    mae = float(np.mean(np.abs(err)))
-    m = np.abs(y_true) > eps                           # MAPE undefined for y=0
-    mape = float(np.mean(np.abs(err[m] / y_true[m])) * 100) if m.any() else np.nan
-    smape = float(np.mean(2 * np.abs(err) / (np.abs(y_true) + np.abs(y_pred) + eps)) * 100)
-    wape = float(np.sum(np.abs(err)) / (np.sum(np.abs(y_true)) + eps) * 100)
-    return {"RMSE": rmse, "MAE": mae, "MAPE(%)": mape, "sMAPE(%)": smape, "WAPE(%)": wape}
-
-
-def evaluate(name, pred_scaled, yte, scaler):
-    """Uses step 1 of the horizon for the main table; inverse-transforms to original scale."""
-    p = inverse(scaler, pred_scaled[:, 0, :])
-    t = inverse(scaler, yte[:, 0, :])
-    rows = {}
-    for j, c in enumerate(COLS):
-        rows[c] = metrics(t[:, j], p[:, j])
+def evaluate(pred_scaled, yte, scaler):
+    """Evaluate across ALL horizon steps on original scale with non-negativity clipping."""
+    p = clip_non_negative(inverse_3d(scaler, pred_scaled))   # (N, H, 2)
+    t = inverse_3d(scaler, yte)                              # (N, H, 2)
+    rows = {c: metrics(t[:, :, j], p[:, :, j]) for j, c in enumerate(COLS)}
     return rows, p, t
 
 
-# ------------------------------------ Main ------------------------------------
-def main(path=URL):
-    set_seed()
-    data = preprocess(path, LOOKBACK, HORIZON)
+def save_npz(path, truth_nhf, preds_nhf, horizon: int):
+    payload = {}
+    for j, c in enumerate(COLS):
+        payload[f"truth__{c}"] = truth_nhf[:, 0, j] if horizon == 1 else truth_nhf[:, :, j]
+        for model_name, arr in preds_nhf.items():
+            payload[f"pred__{model_name}__{c}"] = arr[:, 0, j] if horizon == 1 else arr[:, :, j]
+    np.savez_compressed(path, **payload)
+
+
+def run_horizon(path: str, horizon: int, out_dir: str):
+    data = preprocess(path, LOOKBACK, horizon=horizon)
+    if horizon == 1:
+        compute_cross_correlation(data["train"], max_lag=5)
+
     d, scaler = data["multi"], data["scaler_joint"]
     Xtr, ytr, Xte, yte = d["Xtr"], d["ytr"], d["Xte"], d["yte"]
 
-    print("\nRunning Task 4: Multivariate Forecasting...")
-    print(f"Device: {DEVICE}")
+    results, preds, histories, meta = {}, {}, {}, {}
 
-    results, preds, histories = {}, {}, {}
-
-    out_dir = "multivariate_results"
-    os.makedirs(out_dir, exist_ok=True)
-
-    # Naive baseline: last value of the window
-    naive = Xte[:, -1:, :].repeat(HORIZON, axis=1)
-    results["Naive"], preds["Naive"], truth = evaluate("Naive", naive, yte, scaler)
+    # Naive persistence baseline: repeats last observed value across all H steps
+    t0 = time.perf_counter()
+    naive = np.repeat(Xte[:, -1:, :], horizon, axis=1)
+    naive_infer = time.perf_counter() - t0
+    results["Naive"], preds["Naive"], truth = evaluate(naive, yte, scaler)
+    meta["Naive"] = ("Baseline", 0, 0.0, float(naive_infer))
 
     models = {
-        "LSTM":        LSTMForecaster(2, HORIZON),
-        "PatchTST":    PatchTST(2, LOOKBACK, HORIZON, channel_mix=False),
-        "PatchTST-CM": PatchTST(2, LOOKBACK, HORIZON, channel_mix=True),
+        "LSTM":        LSTMForecaster(2, horizon),
+        "PatchTST":    PatchTST(2, LOOKBACK, horizon, channel_mix=False, use_revin=True),
+        "PatchTST-CM": PatchTST(2, LOOKBACK, horizon, channel_mix=True,  use_revin=True),
     }
     for name, m in models.items():
         set_seed()
-        m, histories[name] = train_model(m, Xtr, ytr, name)
-        results[name], preds[name], _ = evaluate(name, predict(m, Xte), yte, scaler)
+        m, histories[name], train_time = train_model(m, Xtr, ytr, f"{name}-H{horizon}", horizon=horizon)
+        pred_scaled, infer_time = predict_and_time(m, Xte, DEVICE)
+        results[name], preds[name], _ = evaluate(pred_scaled, yte, scaler)
+        meta[name] = ("Multivariate", count_params(m), train_time, infer_time)
 
-    # ---- table ----
-    rows = [(mod, c, *r[c].values()) for mod, r in results.items() for c in COLS]
-    df = pd.DataFrame(rows, columns=["Model", "Series", "RMSE", "MAE", "MAPE(%)", "sMAPE(%)", "WAPE(%)"])
-    print("\n=== Multivariate results (test set, original scale) ===")
+    rows = []
+    for mod, r in results.items():
+        paradigm, params, tr_t, inf_t = meta[mod]
+        for c in COLS:
+            rows.append({
+                "Horizon": horizon,
+                "Paradigm": paradigm,
+                "Model": mod,
+                "Series": c,
+                **r[c],
+                "Params": params,
+                "Train_Time_s": tr_t,
+                "Infer_Time_s": inf_t,
+            })
+
+    df = pd.DataFrame(rows)
+    print(f"\n=== Multivariate results (H={horizon}, test set, original scale) ===")
     print(df.round(3).to_string(index=False))
-    df.to_csv(f"{out_dir}/results.csv", index=False)
+    suffix = "" if horizon == 1 else f"_h{horizon}"
+    df.to_csv(f"{out_dir}/results{suffix}.csv", index=False)
+    save_npz(f"{out_dir}/predictions{suffix}.npz", truth, preds, horizon=horizon)
 
-    # ---- plots ----
-    t = np.arange(len(truth))
-    fig, ax = plt.subplots(2, 1, figsize=(13, 7), sharex=True)
-    for j, c in enumerate(COLS):
-        ax[j].plot(t, truth[:, j], "k", lw=1.0, label="actual")
-        for name in models:
-            ax[j].plot(t, preds[name][:, j], lw=0.8, alpha=0.85, label=name)
-        ax[j].set_ylabel(c); ax[j].legend(ncol=4, fontsize=8)
-    ax[-1].set_xlabel("test minute")
-    fig.suptitle("Multivariate forecasting - predictions vs actual (test set)")
-    fig.tight_layout(); fig.savefig(f"{out_dir}/predictions.png", dpi=130)
+    if horizon == 1:
+        t_axis = np.arange(len(truth))
+        for ext, sl, title in [
+            ("", slice(None), "Multivariate forecasting (PatchTST w/ RevIN, H=1) - predictions vs actual"),
+            ("_zoom", slice(0, min(200, len(truth))), "Zoom: first 200 test minutes (H=1)"),
+        ]:
+            fig, ax = plt.subplots(2, 1, figsize=(13, 7), sharex=True)
+            for j, c in enumerate(COLS):
+                ax[j].plot(t_axis[sl], truth[sl, 0, j], "k", lw=1.1, label="actual")
+                for name in models:
+                    ax[j].plot(t_axis[sl], preds[name][sl, 0, j], lw=0.9, alpha=0.85, label=name)
+                ax[j].set_ylabel(f"{c} (kbps)")
+                ax[j].legend(ncol=4, fontsize=8)
+                ax[j].grid(True, alpha=0.3)
+            ax[-1].set_xlabel("test minute")
+            fig.suptitle(title)
+            fig.tight_layout()
+            fig.savefig(f"{out_dir}/predictions{ext}.png", dpi=130)
+            plt.close()
 
-    zs = slice(0, min(200, len(truth)))                  # zoomed view
-    fig, ax = plt.subplots(2, 1, figsize=(13, 7), sharex=True)
-    for j, c in enumerate(COLS):
-        ax[j].plot(t[zs], truth[zs, j], "k", lw=1.2, label="actual")
-        for name in models:
-            ax[j].plot(t[zs], preds[name][zs, j], lw=1, label=name)
-        ax[j].set_ylabel(c); ax[j].legend(ncol=4, fontsize=8)
-    fig.suptitle("Zoom: first 200 test minutes")
-    fig.tight_layout(); fig.savefig(f"{out_dir}/predictions_zoom.png", dpi=130)
+        fig, ax = plt.subplots(figsize=(7, 4))
+        for name, h_curve in histories.items():
+            ax.plot([v for _, v in h_curve], label=f"{name} val")
+        ax.set_xlabel("epoch")
+        ax.set_ylabel("val MSE (scaled)")
+        ax.legend()
+        ax.grid(True, alpha=0.3)
+        fig.tight_layout()
+        fig.savefig(f"{out_dir}/val_curves.png", dpi=130)
+        plt.close()
 
-    fig, ax = plt.subplots(figsize=(7, 4))
-    for name, h in histories.items():
-        ax.plot([v for _, v in h], label=f"{name} val")
-    ax.set_xlabel("epoch"); ax.set_ylabel("val MSE (scaled)"); ax.legend()
-    fig.tight_layout(); fig.savefig(f"{out_dir}/val_curves.png", dpi=130)
 
-    # correlation between UL and DL (supports the multivariate motivation)
-    corr = data["train"][COLS].corr().iloc[0, 1]
-    print(f"\nPearson corr(UL, DL) on train = {corr:.3f}\n")
+def main(path: str = URL):
+    set_seed()
+    out_dir = "multivariate_results"
+    os.makedirs(out_dir, exist_ok=True)
+    print(f"\nRunning Task 4: Multivariate Forecasting (Device: {DEVICE})")
+    for h in HORIZONS:
+        run_horizon(path, horizon=h, out_dir=out_dir)
 
 
 if __name__ == "__main__":
