@@ -3,6 +3,7 @@ Task 4 - Multivariate forecasting (UL + DL together)
 ====================================================
 Models:
 - Naive            : persistence baseline (repeats last observed value across H steps)
+- Ridge            : linear L2 regression baseline
 - LSTM (multi)     : input (L, 2) -> output (H, 2)
 - PatchTST         : channel-independent patch Transformer + RevIN (Nie et al., 2023)
 - PatchTST-CM      : channel-mixing patch Transformer + RevIN + learnable channel embedding
@@ -25,6 +26,7 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
+from sklearn.linear_model import Ridge
 from preprocessing import preprocess, COLS, LOOKBACK, URL
 from metrics_utils import (
     metrics, clip_non_negative, inverse_3d, split_train_val,
@@ -247,6 +249,24 @@ def run_horizon(path: str, horizon: int, out_dir: str):
     naive_infer = time.perf_counter() - t0
     results["Naive"], preds["Naive"], truth = evaluate(naive, yte, scaler)
     meta["Naive"] = ("Baseline", 0, 0.0, float(naive_infer))
+
+    # Linear Regression baseline (Ridge) on flattened lookback windows
+    Xtr_flat = Xtr.reshape(len(Xtr), -1)
+    ytr_flat = ytr.reshape(len(ytr), -1)
+    Xte_flat = Xte.reshape(len(Xte), -1)
+
+    t0 = time.perf_counter()
+    ridge = Ridge(alpha=1.0).fit(Xtr_flat, ytr_flat)
+    ridge_train = time.perf_counter() - t0
+
+    t0 = time.perf_counter()
+    ridge_pred = ridge.predict(Xte_flat).reshape(-1, horizon, len(COLS))
+    ridge_infer = time.perf_counter() - t0
+
+    ridge_params = int(ridge.coef_.size + ridge.intercept_.size)
+    results["Ridge"], preds["Ridge"], _ = evaluate(ridge_pred, yte, scaler)
+    meta["Ridge"] = ("Baseline", ridge_params, float(ridge_train), float(ridge_infer))
+    print(f"[Ridge-H{horizon}] closed-form OLS/L2, params={ridge_params:,}, train={ridge_train:.4f}s")
 
     models = {
         "LSTM":        LSTMForecaster(2, horizon),
