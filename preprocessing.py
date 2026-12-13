@@ -26,22 +26,23 @@ COLS = ["UL_bitrate", "DL_bitrate"]
 
 
 # --------------------------------- 1. Loading ---------------------------------
-def load_raw(path_or_url: str = URL) -> pd.DataFrame:
+def load_raw(path_or_url: str = URL, verbose: bool = True) -> pd.DataFrame:
     df = pd.read_csv(path_or_url)
     assert set(COLS) <= set(df.columns), f"Expected columns {COLS}"
-    print("\n--- Loading and Quality check ---")
-    print(f"Raw: {len(df)} samples (~ {len(df)/3600:.2f} hours if 1 sample = 1 s)")
-    print("NaN per column:")
-    for col, count in df[COLS].isna().sum().items():
-        print(f" {col:<12} {count}")
-    print("Negative values:", int((df[COLS] < 0).sum().sum()))
+    if verbose:
+        print("\n--- Loading and Quality check ---")
+        print(f"Raw: {len(df)} samples (~ {len(df)/3600:.2f} hours if 1 sample = 1 s)")
+        print("NaN per column:")
+        for col, count in df[COLS].isna().sum().items():
+            print(f" {col:<12} {count}")
+        print("Negative values:", int((df[COLS] < 0).sum().sum()))
     # Interpolate in case of missing values
     df = df[COLS].interpolate(limit_direction="both")
     return df
 
 
 # --------------------------------- 2. Aggregation / minute ---------------------------------
-def aggregate_per_minute(df: pd.DataFrame, k: int = AGG) -> pd.DataFrame:
+def aggregate_per_minute(df: pd.DataFrame, k: int = AGG, verbose: bool = True) -> pd.DataFrame:
     """Mean over k seconds. The last incomplete bin is dropped so that every
     point is computed from exactly k samples."""
     n_full = (len(df) // k) * k
@@ -49,17 +50,19 @@ def aggregate_per_minute(df: pd.DataFrame, k: int = AGG) -> pd.DataFrame:
     df = df.iloc[:n_full]
     out = df.groupby(np.arange(n_full) // k).mean()
     out.index.name = "minute"
-    print(f"\n--- Aggregation and Split ---")
-    print(f"Aggregation: {n_full} -> {len(out)} points "
-          f"(dropped {dropped} samples of the incomplete last minute)")
+    if verbose:
+        print(f"\n--- Aggregation and Split ---")
+        print(f"Aggregation: {n_full} -> {len(out)} points "
+              f"(dropped {dropped} samples of the incomplete last minute)")
     return out
 
 
 # --------------------------------- 3. Train / test ---------------------------------
-def chrono_split(df: pd.DataFrame, ratio: float = TRAIN_RATIO):
+def chrono_split(df: pd.DataFrame, ratio: float = TRAIN_RATIO, verbose: bool = True):
     cut = int(len(df) * ratio)
     train, test = df.iloc[:cut].copy(), df.iloc[cut:].copy()
-    print(f"Split (no shuffle): train={len(train)}, test={len(test)}")
+    if verbose:
+        print(f"Split (no shuffle): train={len(train)}, test={len(test)}")
     return train, test
 
 
@@ -97,10 +100,10 @@ def make_windows(series_scaled: np.ndarray, lookback: int = LOOKBACK,
 
 
 # --------------------------------- main ---------------------------------
-def preprocess(path_or_url: str = URL, lookback: int = LOOKBACK, horizon: int = HORIZON):
-    raw = load_raw(path_or_url)
-    mins = aggregate_per_minute(raw)
-    train, test = chrono_split(mins)
+def preprocess(path_or_url: str = URL, lookback: int = LOOKBACK, horizon: int = HORIZON, verbose: bool = True):
+    raw = load_raw(path_or_url, verbose=verbose)
+    mins = aggregate_per_minute(raw, verbose=verbose)
+    train, test = chrono_split(mins, verbose=verbose)
     per_series, joint = fit_scalers(train)
 
     data = {"minutely": mins, "train": train, "test": test,
@@ -121,11 +124,12 @@ def preprocess(path_or_url: str = URL, lookback: int = LOOKBACK, horizon: int = 
     Xte, yte = make_windows(te, lookback, horizon, context=tr)
     data["multi"] = dict(Xtr=Xtr, ytr=ytr, Xte=Xte, yte=yte)
 
-    print("\n--- Rolling Windows ---")
-    for k in [f"uni_{c}" for c in COLS] + ["multi"]:
-        d = data[k]
-        print(f"{k:15s} Xtr{d['Xtr'].shape} ytr{d['ytr'].shape} "
-              f"Xte{d['Xte'].shape} yte{d['yte'].shape}")
+    if verbose:
+        print("\n--- Rolling Windows ---")
+        for k in [f"uni_{c}" for c in COLS] + ["multi"]:
+            d = data[k]
+            print(f"{k:15s} Xtr{d['Xtr'].shape} ytr{d['ytr'].shape} "
+                  f"Xte{d['Xte'].shape} yte{d['yte'].shape}")
     return data
 
 

@@ -232,7 +232,7 @@ def save_npz(path, truth_nhf, preds_nhf, horizon: int):
 
 
 def run_horizon(path: str, horizon: int, out_dir: str):
-    data = preprocess(path, LOOKBACK, horizon=horizon)
+    data = preprocess(path, LOOKBACK, horizon=horizon, verbose=False)
     if horizon == 1:
         compute_cross_correlation(data["train"], max_lag=5)
 

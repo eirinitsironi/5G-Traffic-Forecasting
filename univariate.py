@@ -413,7 +413,7 @@ def main(path: str = URL):
     print(f"\nRunning Task 3: Univariate Forecasting (Device: {DEVICE})")
 
     # 1. Primary horizon H=1
-    data_h1 = preprocess(path, LOOKBACK, horizon=1)
+    data_h1 = preprocess(path, LOOKBACK, horizon=1, verbose=False)
     check_periodicity(data_h1["train"], out_dir)
 
     df_raw, preds_raw, truth, hist_raw = run_suite(data_h1, mode="raw", horizon=1)
@@ -445,7 +445,7 @@ def main(path: str = URL):
     for h in HORIZONS:
         if h == 1:
             continue
-        data_h = preprocess(path, LOOKBACK, horizon=h)
+        data_h = preprocess(path, LOOKBACK, horizon=h, verbose=False)
         df_h, preds_h, truth_h, _ = run_suite(data_h, mode="raw", horizon=h)
         print(f"\n=== Univariate Results (Raw, H={h}, overall across {h} steps) ===")
         print(df_h.round(3).to_string(index=False))
